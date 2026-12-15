@@ -790,7 +790,16 @@ func listToSchemaField(n *schema.GroupNode, currentLevels file.LevelInfo, ctx *s
 		//   If the name is array or ends in _tuple, this should be a list of struct
 		//   even for single child elements.
 		listGroup := listNode.(*schema.GroupNode)
-		if listGroup.NumFields() == 1 && (listGroup.Name() != "array" && listGroup.Name() != n.Name()+"_tuple") {
+		// A repeated group named `array` (or `<name>_tuple`) is normally
+		// interpreted as a struct element for the legacy two-level LIST
+		// encoding.  If that group is itself LIST-annotated, however, the
+		// Parquet LIST rules make it the nested list element (the shape
+		// emitted by old parquet-avro writers for arrays of arrays).
+		if listGroup.LogicalType().Equals(schema.NewListLogicalType()) {
+			if err := nestedListElementToSchemaField(listGroup, currentLevels, ctx, out, &out.Children[0]); err != nil {
+				return err
+			}
+		} else if listGroup.NumFields() == 1 && (listGroup.Name() != "array" && listGroup.Name() != n.Name()+"_tuple") {
 			// list of primitive type
 			if err := nodeToSchemaField(listGroup.Field(0), currentLevels, ctx, out, &out.Children[0]); err != nil {
 				return err
@@ -836,6 +845,55 @@ func listToSchemaField(n *schema.GroupNode, currentLevels file.LevelInfo, ctx *s
 	out.LevelInfo = currentLevels
 	// At this point current levels contains the def level for this list,
 	// we need to reset to the prior parent.
+	out.LevelInfo.RepeatedAncestorDefLevel = repeatedAncestorDef
+	return nil
+}
+
+// nestedListElementToSchemaField resolves a repeated LIST-annotated group
+// that serves as the element of another LIST.  Such a group is necessarily
+// repeated (and therefore cannot be passed through listToSchemaField, which
+// handles the enclosing optional/required LIST group), but its repeated child
+// still forms a regular list element.
+func nestedListElementToSchemaField(n *schema.GroupNode, currentLevels file.LevelInfo, ctx *schemaTree, parent, out *SchemaField) error {
+	if n.NumFields() != 1 {
+		return errors.New("nested LIST groups must have only 1 child")
+	}
+	listNode := n.Field(0)
+	if listNode.RepetitionType() != parquet.Repetitions.Repeated {
+		return errors.New("nested LIST elements must be repeated")
+	}
+	if listNode.Type() != schema.Primitive {
+		return errors.New("nested LIST groups with non-primitive elements are not supported")
+	}
+
+	repeatedAncestorDef := currentLevels.IncrementRepeated()
+	out.Children = makeSchemaFields(1)
+	ctx.LinkParent(out, parent)
+	ctx.LinkParent(&out.Children[0], out)
+
+	primitiveNode := listNode.(*schema.PrimitiveNode)
+	colIndex := ctx.schema.ColumnIndexByNode(primitiveNode)
+	arrowType, err := getArrowType(primitiveNode.PhysicalType(), primitiveNode.LogicalType(), primitiveNode.TypeLength())
+	if err != nil {
+		return err
+	}
+	if ctx.props.ReadDict(colIndex) && isDictionaryReadSupported(arrowType) {
+		arrowType = &arrow.DictionaryType{IndexType: arrow.PrimitiveTypes.Int32, ValueType: arrowType}
+	}
+	if arrow.IsBinaryLike(arrowType.ID()) && ctx.props.ForceLarge(colIndex) {
+		switch arrowType.ID() {
+		case arrow.STRING:
+			arrowType = arrow.BinaryTypes.LargeString
+		case arrow.BINARY:
+			arrowType = arrow.BinaryTypes.LargeBinary
+		}
+	}
+
+	itemField := arrow.Field{Name: listNode.Name(), Type: arrowType, Nullable: false, Metadata: createFieldMeta(int(listNode.FieldID()))}
+	populateLeaf(colIndex, &itemField, currentLevels, ctx, out, &out.Children[0])
+	out.Field = &arrow.Field{Name: n.Name(), Type: arrow.ListOfField(itemField), Nullable: false,
+		Metadata: createFieldMeta(int(n.FieldID()))}
+	out.LevelInfo = currentLevels
 	out.LevelInfo.RepeatedAncestorDefLevel = repeatedAncestorDef
 	return nil
 }

@@ -19,6 +19,7 @@ package pqarrow_test
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -40,6 +41,27 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestArrowReaderNestedTwoLevelListNamedArray(t *testing.T) {
+	// This is the legacy parquet-avro two-level encoding for an array of
+	// arrays.  The repeated `array` group is itself LIST-annotated and must be
+	// represented as a nested list, rather than as a struct element.
+	const encoded = "UEFSMRUAFTQVNCwVDBUAFQYVBgAAAwAAAAMYAAMAAAADPwkBAAAAAgAAAAMAAAAVAhlMSAZzY2hlbWEVAgA1AhgBYRUCFQZMPAAAADUEGAVhcnJheRUCFQZMPAAAABUCJQQYBWFycmF5ABYIGRwZHCYAHBUCGSUABhk4AWEFYXJyYXkFYXJyYXkVABYMFlYWViYIAAAWVhYIACgFY3JhZnQAcwAAAFBBUjE="
+	data, err := base64.StdEncoding.DecodeString(encoded)
+	require.NoError(t, err)
+
+	reader, err := file.NewParquetReader(bytes.NewReader(data))
+	require.NoError(t, err)
+	defer reader.Close()
+	arrowReader, err := pqarrow.NewFileReader(reader, pqarrow.ArrowReadProperties{}, memory.DefaultAllocator)
+	require.NoError(t, err)
+	tbl, err := arrowReader.ReadTable(context.Background())
+	require.NoError(t, err)
+	defer tbl.Release()
+
+	want := arrow.ListOfNonNullable(arrow.ListOfNonNullable(arrow.PrimitiveTypes.Int32))
+	assert.Truef(t, arrow.TypeEqual(tbl.Schema().Field(0).Type, want), "expected: %s\ngot: %s", want, tbl.Schema().Field(0).Type)
+}
 
 func getDataDir() string {
 	datadir := os.Getenv("PARQUET_TEST_DATA")
